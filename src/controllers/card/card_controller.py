@@ -1,8 +1,8 @@
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import UploadFile, status
-from sqlmodel import Session, col, select
+from fastapi import UploadFile
+from sqlmodel import Session, select
 
 from src.helpers.image_uploader import save_image
 from src.helpers.paginator import Paginate, PaginationResponse, PaginatorQuery
@@ -12,7 +12,6 @@ from src.schemas.card_schema import (
     CardFullResponse,
     CardResponse,
     CardVariantFullResponse,
-    CardvariantResponse,
     UpdateCardSchema,
 )
 from src.schemas.common_schema import CommonResponseSchema
@@ -20,8 +19,31 @@ from src.schemas.institution_schema import InstitutionGetschema
 from src.utils.custom_errors import AppError
 from src.utils.fetcher import Fetcher
 
+def _get_card(db: Session, card_id: UUID) -> Card:
+    return Fetcher(
+        database=db,
+        table=(Card,),
+        where=(Card.id == card_id,),
+        error="Card not found",
+    ).get_one()
 
-# Create card function
+def _ensure_exists(db: Session, model, id_: UUID, label: str) -> None:
+    if not db.get(model, id_):
+        raise AppError(status_code=400, detail=f"{label} does not exist")
+
+def _save(db: Session, obj):
+    db.add(obj)
+    db.commit()
+    db.refresh(obj)
+    return obj
+
+def _to_full_response(card: Card) -> CardFullResponse:
+    return CardFullResponse(
+        card=CardResponse(**card.model_dump()),
+        variants=[CardVariantFullResponse(**v.model_dump()) for v in card.variants],
+        institution=InstitutionGetschema(**card.institution.model_dump()),
+    )
+
 async def create_card_controller(
     usage_time: str,
     category_id: UUID,
@@ -30,53 +52,34 @@ async def create_card_controller(
     description: str,
     started_date: datetime,
     expiration_date: datetime,
-    image: UploadFile,
+    image: list[UploadFile],
     db: Session,
 ):
-    category = db.exec(
-        select(Category).where(col(Category.id).__eq__(category_id))
-    ).first()
-    if not category:
-        raise AppError(status_code=400, detail="Category does not exist")
-
-    institution = db.exec(
-        select(Institutions).where(col(Institutions.id).__eq__(institution_id))
-    ).first()
-    if not institution:
-        raise AppError(status_code=400, detail="Institution does not exist")
+    _ensure_exists(db, Category, category_id, "Category")
+    _ensure_exists(db, Institutions, institution_id, "Institution")
 
     if expiration_date <= started_date:
         raise AppError(
             status_code=400, detail="Expiration date must be after start date"
         )
 
-    existing_card = db.exec(select(Card).where(col(Card.name).__eq__(name))).first()
-    if existing_card:
+    if db.exec(select(Card).where(Card.name == name)).first():
         raise AppError(status_code=400, detail="Card already exists")
-    saved_image = []
 
-    for i in image:
-        saved_image.append(save_image(i))
-
-    # card_image_url = save_image(image) if image else None
-
-    new_card = Card(
-        institution_id=institution_id,
-        category_id=category_id,
-        name=name,
-        started_date=started_date,
-        expiration_date=expiration_date,
-        description=description,
-        image_url=saved_image,
-        usage_time=usage_time,
+    new_card = _save(
+        db,
+        Card(
+            institution_id=institution_id,
+            category_id=category_id,
+            name=name,
+            description=description,
+            started_date=started_date,
+            expiration_date=expiration_date,
+            usage_time=usage_time,
+            image_url=[save_image(i) for i in image],
+        ),
     )
-
-    db.add(new_card)
-    db.commit()
-    db.refresh(new_card)
-
     return CardResponse(**new_card.model_dump())
-
 
 async def get_all_cards_controller(
     db: Session,
@@ -88,97 +91,48 @@ async def get_all_cards_controller(
     input_data: Paginate,
     search,
 ) -> PaginationResponse[CardFullResponse]:
-    filter_ = ()
+    conditions = (
+        Card.status == status_ if status_ else None,
+        Card.created_at >= start_date if start_date else None,
+        Card.created_at <= ending_date if ending_date else None,
+        Card.institution_id.in_(institution) if institution else None,
+        Card.category_id.in_(category) if category else None,
+    )
+    filters = tuple(c for c in conditions if c is not None)
 
-    if status_:
-        filter_ += (Card.status == status_,)
-    if start_date:
-        filter_ += (Card.created_at >= start_date,)
-    if ending_date:
-        filter_ += (Card.created_at <= ending_date,)
-    if institution:
-        filter_ += (col(Card.institution_id).in_(institution),)
-    if category:
-        filter_ += (col(Card.category_id).in_(category),)
-
-    total_cards, data = await PaginatorQuery.paginate(
+    pagination, data = await PaginatorQuery.paginate(
         table_name=Card,
         input_data=input_data,
         session=db,
-        filters=filter_,
+        filters=filters,
         search=search,
     )
 
     return PaginationResponse(
-        pagination=total_cards,
-        data=[
-            CardFullResponse(
-                card=CardResponse(**d.model_dump()),
-                variants=[
-                    CardVariantFullResponse(**d.model_dump()) for d in d.variants
-                ],
-                institution=InstitutionGetschema(**d.institution.model_dump()),
-            )
-            for d in data
-        ],
+        pagination=pagination,
+        data=[_to_full_response(card) for card in data],
     )
 
-
-# Fetch single card by ID
 async def get_card_by_id_controller(card_id: UUID, db: Session):
-    card = Fetcher(
-        database=db,
-        table=(Card,),
-        where=(Card.id == card_id,),
-        error="Card not found",
-    ).get_one()
+    return _to_full_response(_get_card(db, card_id))
 
-    return CardFullResponse(
-        card=CardResponse(**card.model_dump()),
-        variants=[CardVariantFullResponse(**d.model_dump()) for d in card.variants],
-        institution=InstitutionGetschema(**card.institution.model_dump()),
-    )
-
-
-# Update card by ID
 async def update_card_by_id_controller(
     card_id: UUID,
     input_data: UpdateCardSchema,
     db: Session,
 ):
-    statement = select(Card).where(col(Card.id).__eq__(card_id))
-    existing_card = db.exec(statement).first()
-    if not existing_card:
-        raise AppError(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Card not found",
-        )
-
-    card_update_data = input_data.model_dump(exclude_unset=True, exclude_none=True)
-    existing_card.sqlmodel_update(card_update_data)
-
-    db.add(existing_card)
-    db.commit()
-    db.refresh(existing_card)
+    card = _get_card(db, card_id)
+    card.sqlmodel_update(input_data.model_dump(exclude_unset=True, exclude_none=True))
+    _save(db, card)
 
     return CommonResponseSchema(
         message="Card updated successfully",
-        data=CardResponse(**existing_card.model_dump()),
+        data=CardResponse(**card.model_dump()),
     )
 
-
 async def mark_card_as_deleted_controller(card_id: UUID, db: Session) -> dict:
-    existing_card = Fetcher(
-        database=db,
-        table=(Card,),
-        where=(Card.id == card_id,),
-        error="Card not found",
-    ).get_one()
-
-    existing_card.is_deleted = True
-
-    db.add(existing_card)
-    db.commit()
-    db.refresh(existing_card)
+    card = _get_card(db, card_id)
+    card.is_deleted = True
+    _save(db, card)
 
     return {"detail": "Card marked as deleted successfully"}
